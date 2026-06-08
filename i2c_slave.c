@@ -199,6 +199,7 @@ ISR(TWI_vect)
   {
     case I2C_STX_ADR_ACK:            // Own SLA+R has been received; ACK has been returned
      I2C_bufPtr   = 0;                                 // Set buffer pointer to first data location
+     // fallthrough
     case I2C_STX_DATA_ACK:           // Data byte in TWDR has been transmitted; ACK has been received
 	  if (I2C_msgSize && I2C_bufPtr < I2C_msgSize) {	 
 		TWDR = I2C_buf[I2C_bufPtr++];
@@ -276,7 +277,7 @@ ISR(TWI_vect)
       break;           
     case I2C_SRX_ADR_DATA_NACK:      // Previously addressed with own SLA+W; data has been received; NOT ACK has been returned
     case I2C_SRX_GEN_DATA_NACK:      // Previously addressed with general call; data has been received; NOT ACK has been returned
-    case I2C_STX_DATA_ACK_LAST_BYTE: // Last data byte in TWDR has been transmitted (TWEA = “0”); ACK has been received
+    case I2C_STX_DATA_ACK_LAST_BYTE: // Last data byte in TWDR has been transmitted (TWEA = Â“0Â”); ACK has been received
     case I2C_BUS_ERROR:         // Bus error due to an illegal START or STOP condition
       I2C_state = TWSR;                 //Store TWI State as error message, operation also clears noErrors bit
       TWCR =  (1<<TWSTO)|(1<<TWINT);   //Recover from I2C_BUS_ERROR, this will release the SDA and SCL pins thus enabling other devices to use the bus

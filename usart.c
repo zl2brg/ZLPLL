@@ -61,6 +61,7 @@ uint8_t USART_rxready() {
 }
 
 int USART_getchar(FILE *FP) {
+    (void)FP;
     while (!(UCSR0A & _BV(RXC0))) 
 	wdt_reset(); // Wait for RX Ready
     return UDR0;
@@ -70,6 +71,7 @@ int USART_getchar(FILE *FP) {
 // Writes a character to the serial port.
 int USART_putchar( const char c, FILE *fp)
 {
+    (void)fp;
     while (!(UCSR0A & (1 <<UDRE0)))
 		{ /* NOP */ }
     UDR0 = c;

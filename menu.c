@@ -78,6 +78,7 @@ void pwm_update(uint8_t op, struct entry *e) {
 #endif
 
 void freq_update(uint8_t op, struct entry *e) {
+	(void)op;
 	rf.rf_freq = e->val.f;
 	set_freq(rf.rf_freq);
 }
@@ -148,7 +149,7 @@ void entry_event(uint8_t ev) {
 		case DIR_PRESS:
 			if (entry.pos >= entry.digits-1)
 			goto done;
-			// Fallthough
+			// fallthrough
 		case DIR_CW2:
 			if (entry.pos < entry.digits-1) {
 				entry.pos++;
@@ -199,7 +200,7 @@ void entry_event(uint8_t ev) {
 			case DIR_PRESS:
 				if (entry.pos >= entry.digits-1)
 					goto done2; 
-				// Fall-though
+				// fallthrough
 			case DIR_CW2:
 				if (entry.pos < entry.digits-1) {
 					entry.pos++;

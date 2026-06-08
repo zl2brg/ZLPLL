@@ -353,7 +353,7 @@ void ADF5355_fsk(uint16_t step, int16_t delta)
 		intN--;
 		FRAC1 = ((int32_t)MOD1 + FRAC1);
 	}
-	if (FRAC1 >= MOD1)
+	if (FRAC1 >= (int32_t)MOD1)
 	{ // Next integer divisor up
 		intN++;
 		FRAC1 -= MOD1;

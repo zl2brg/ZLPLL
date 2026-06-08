@@ -115,6 +115,7 @@
 #include <avr/eeprom.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 
 #include <avr/interrupt.h>
 #include <avr/pgmspace.h>
@@ -1085,6 +1086,7 @@ void cmd_save(int ch) {
 
 void cmd_debug(uint8_t argc, char *argv[]) {
 	uint8_t *var, val;
+	(void)argc;
 	
 	var = NULL;
 	if (strcasecmp_P(argv[1], PSTR("I2C"))==0)  var = &debug_I2C;	else
@@ -1217,6 +1219,7 @@ void exec_command(char *buf)
 		} else
 #endif
 		if (strcasecmp_P(argv[0], PSTR("ref"))==0) {
+			longfreq = parse_decimal_number(argv[1]);
 			cf.ext_ref = longfreq;
 			if (cf.ext_ref < 500000 || cf.ext_ref > 10000000){
 				PRINTLN("ref out of range");
@@ -1730,17 +1733,21 @@ main(void) {
 				putchar('\n');
 				*cmdp = (char)0;
 				// Sanitize input buffer before executing the command
+				uint8_t valid = 1;
 				for (char *p = cmdbuf; *p; ++p) {
 					if (!isprint((unsigned char)*p) && *p != ' ') {
 						PRINTLN("Invalid input detected. Command aborted.");
 						cmdp = cmdbuf; // Reset buffer
 						show_prompt = 1;
-						return;
+						valid = 0;
+						break;
 					}
 				}
-				exec_command(cmdbuf);
-				show_prompt = 1;		// Display prompt
-				cmdp = cmdbuf;
+				if (valid) {
+					exec_command(cmdbuf);
+					show_prompt = 1;		// Display prompt
+					cmdp = cmdbuf;
+				}
 			} else if ((key == (char)0x08 || key == (char)0x7F) && cmdp > cmdbuf) { // Backspace
 				cmdp--; // Move pointer back
 				PRINT("\b \b"); // Erase last character on screen
@@ -1785,7 +1792,7 @@ void default_config()
 	for (channel = 0;channel < MAX_CHANNELS;channel++)
 	{
 		memcpy_P(&rf, &default_chanel_config[channel],sizeof(rf));
-		eeprom_write_block(&rf,(const char *) (EEPROM_CHAN + sizeof(rf)* channel) ,	sizeof(rf));
+		eeprom_write_block(&rf,(void *) (EEPROM_CHAN + sizeof(rf)* channel) ,	sizeof(rf));
 	}
 }
 
