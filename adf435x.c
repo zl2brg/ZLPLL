@@ -52,7 +52,7 @@ PLL_Write(uint32_t out) {
 }
 
 void
-ADF4351_set_freq(float freq)
+ADF4351_set_freq(uint32_t freq_10hz)
 {
 	uint16_t INT;
 	uint16_t FRAC;
@@ -63,6 +63,7 @@ ADF4351_set_freq(float freq)
 	uint8_t  refdbl = 0;
 	float    ref, pfd, intf;
 	float    rem;
+	float    freq = (float)freq_10hz / 100000.0f;
 	
 	float besterr;
 	float error;
@@ -80,7 +81,7 @@ ADF4351_set_freq(float freq)
 	if (freq < ADF4351_MIN_FREQ)
 		freq = ADF4351_MIN_FREQ;
 
-	ref = clkmode ? cf.ext_ref : cf.int_ref;
+	ref = (float)(clkmode ? cf.ext_ref : cf.int_ref) / 100000.0f;
 
 	RDIV = rf.rdiv;
 
@@ -213,7 +214,7 @@ ADF4351_set_freq(float freq)
 
 	PLL.freq = freq;
 	PLL.INT = INT;
-	PLL.FRAC = FRAC;
+	PLL.FRAC1 = FRAC;
 	PLL.MOD = MOD;
 	PLL.RDIV = RDIV;
 	PLL.rf_mult = 1;		// Multiplication factor
@@ -248,7 +249,7 @@ void ADF4351_fsk(uint16_t step, int16_t delta) {
 	int32_t frac;
 	int32_t intx;
 
-	frac = PLL.FRAC + delta;
+	frac = PLL.FRAC1 + delta;
 	intx = PLL.INT;
 	//  Adjust integer divisor if fractional part is now outr of range
 	while (frac < 0) {

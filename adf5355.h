@@ -39,7 +39,7 @@
 #define ADF5355_MODULUS1	16777216
 
 #define MAX_VCO_FREQ 680000000
-#define MAX_REF_FREQ 100000000
+#define MAX_REF_FREQ 10000000
 
 
 extern  uint64_t  __udivdi3( uint64_t , uint64_t  );

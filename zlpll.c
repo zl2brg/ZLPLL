@@ -102,9 +102,8 @@
 //      - Fixed floating point precision register calculation inaccuracies by moving to 64/32bit integer math. 
 //      - Register calculations are based on Andy G4JNT's code. Frequency calculation now accurate to 10Hz below 6.8Ghz and //		- 20Hz above. 
 //		- Added range checking for ref frequency
-// 
-// Rev V4.4B 
-//		- Fixed bug in frequency parser and incorrect register 6 divisor setting
+//
+// Rev V4.4B	 Added Q65 beacon modes A-E, 15,30, 60s and 120s
 // TODO:
 //		Check I2C Pullups to stop lockup at power on
 //
@@ -125,11 +124,8 @@
 
 #include "zlpll.h"
 #include "usart.h"
-#include "lcd.h"
 #include "twi.h"
 #include "cw.h"
-#include "encoder.h"
-#include "menu.h"
 #include "config.h"
 
 
@@ -149,24 +145,14 @@ uint16_t	intcnt=100;
 #if CW_BEACON
 uint8_t  cw_bits=1, key_down;
 uint16_t dotlen;
-uint8_t *cw_msgp, *cw_msgstart;
+uint16_t cw_msg_addr, cw_msg_base;
 uint8_t cw_msgtype;
+uint8_t  cw_repeat_limit = 0;
+uint8_t  cw_repeat_count = 0;
+uint8_t  cw_force_carrier = 0;
 #endif
 
-//  Valid values for the rf.mode settings
-//
-//  Note that bit 0 = RF on/off status
-//            bit 1 = LO(0) / CW Mode(1)
-//			  bit 2 = Sweep enable bit
-//
-#define	MODE_LO_RFOFF		0		// 0b000
-#define MODE_LO_RFON		1		// 0b001
-#define MODE_CW_RFKEY		2		// 0b010
-#define MODE_CW_RFON		3		// 0b011
-#define MODE_SWEEP			5		// 0b101
 
-#define MODE_RFON_BIT			0b001
-#define MODE_BEACON_BIT			0b010
 
 //  Delayed operation for keying RF envelope during CW keying
 uint8_t  opdelay;
@@ -196,7 +182,214 @@ uint8_t  debug_PLL = 0;
 uint8_t  debug_REF = 0;
 uint8_t  debug_CHAN = 0;
 
-uint8_t	 lcd_active, dial_active;
+// GPS NMEA parser and Q65 Beacon state variables
+volatile uint8_t gps_hour = 99;
+volatile uint8_t gps_minute = 99;
+volatile uint8_t gps_second = 99;
+volatile uint8_t gps_synced = 0;
+
+volatile uint8_t q65_active = 0;
+volatile uint8_t q65_symbol_idx = 0;
+volatile uint16_t q65_tick_counter = 0;
+volatile uint16_t q65_symbol_ticks = 60;
+volatile uint16_t q65_symbol_tick_base = 60;
+volatile uint8_t q65_symbol_tick_rem = 0;
+volatile uint8_t q65_symbol_tick_accum = 0;
+volatile uint16_t q65_last_interval_ticks = 0;
+volatile uint8_t softint_q65_step = 0;
+volatile uint8_t fsk_initialized = 0;
+volatile uint8_t q65_sdreset_val = 1;
+volatile uint8_t q65_debug_no_gps = 0;
+volatile uint8_t q65_txnow_repeat = 0;
+volatile uint8_t q65_mode7_phase = 0;
+volatile uint8_t q65_allow_cw_start = 0;
+volatile uint8_t q65_mode7_cw_active = 0;
+volatile uint32_t q65_mode7_cw_deadline = 0;
+volatile uint8_t q65_repeat_15_pending = 0;
+volatile uint8_t q65_mode7_gap_beep = 0;
+volatile uint16_t q65_mode7_beep_ticks = 0;
+
+// Pre-encoded Q65 symbols (ZL2BRG RE68 10 as default)
+const uint8_t q65_symbols[85] PROGMEM = {
+     0, 64, 20, 38,  7, 16, 51, 47,  0,  4,
+     1,  0,  0,  1,  0,  1,  2, 33, 45, 32,
+    26,  0,  0, 23, 23,  0,  0, 45, 45, 41,
+    41, 50,  0, 33,  0, 36,  4,  0, 40, 40,
+    40, 44, 64, 55, 55,  0, 43, 25, 52,  0,
+    21, 53,  6,  6,  0, 44, 57, 58, 29,  0,
+    29,  0,  8, 45,  3,  0, 10, 52,  0, 38,
+    21, 27, 27,  0, 38,  0, 38, 28, 63, 34,
+    34, 54, 59,  1,  0
+};
+
+static void q65_start_frame(void);
+
+#if CW_BEACON
+static void cw_reset_keyer_state(void);
+#endif
+
+static const char *q65_mode_desc(uint8_t mode) {
+	if (mode == 0) return "Off";
+	if (mode == 1) return "Even Min";
+	if (mode == 2) return "Odd Min";
+	if (mode == 3) return "Every Min";
+	return "Invalid";
+}
+
+static void q65_reset_defaults(uint8_t keep_mode) {
+	uint8_t mode = cf.q65_beacon_tx_mode;
+	if (mode > 3) {
+		mode = 0;
+	}
+
+	cf.q65_submode = 1;         // Default Submode B
+	cf.q65_period = 30;         // 30s default
+	cf.q65_beacon_tx_mode = keep_mode ? mode : 0;  // disabled by default unless preserving
+	cf.q65_tone_spacing = 667;  // fallback in case submode is custom
+	update_q65_spacing();
+	q65_sdreset_val = 1;        // default behavior for ADF5355 FSK
+	q65_debug_no_gps = 0;       // debug mode disabled by default
+	q65_txnow_repeat = 0;       // txnow repeat disabled by default
+	q65_mode7_phase = 0;        // mode7 phase (Q65 -> CW sequence)
+	q65_allow_cw_start = 0;
+	q65_mode7_cw_active = 0;
+	q65_mode7_cw_deadline = 0;
+	q65_repeat_15_pending = 0;
+	q65_mode7_gap_beep = 0;
+	q65_mode7_beep_ticks = 0;
+}
+
+void parse_gps_nmea(const char *buf) {
+	// Check if it is RMC or GGA
+	if (buf[0] == '$' && 
+		((buf[3] == 'R' && buf[4] == 'M' && buf[5] == 'C') ||
+		 (buf[3] == 'G' && buf[4] == 'G' && buf[5] == 'A'))) {
+		
+		// The first comma should be at index 6
+		if (buf[6] == ',') {
+			uint8_t i;
+			uint8_t valid = 1;
+			for (i = 7; i <= 12; i++) {
+				if (buf[i] < '0' || buf[i] > '9') {
+					valid = 0;
+					break;
+				}
+			}
+			if (valid) {
+				gps_hour = (buf[7] - '0') * 10 + (buf[8] - '0');
+				gps_minute = (buf[9] - '0') * 10 + (buf[10] - '0');
+				gps_second = (buf[11] - '0') * 10 + (buf[12] - '0');
+				gps_synced = 1;
+			}
+		}
+	}
+}
+
+static void pll_restore_center(void) {
+	fsk_initialized = 0;
+	PLL(set_freq)(rf.rf_freq);
+}
+
+void q65_next_symbol(void) {
+	if (!q65_active) return;
+	
+	if (q65_symbol_idx < 85) {
+		uint8_t symbol = pgm_read_byte(&q65_symbols[q65_symbol_idx]);
+		int8_t offset = (int8_t)symbol; // positive offset (0 to 64)
+		
+		// tone spacing is in 100th of Hz (e.g. 667 for 6.67 Hz)
+		// PLL(fsk) takes step in centi-Hz (100th of Hz)
+		PLL(fsk)(cf.q65_tone_spacing, offset);
+		DEBUG(PLL, "Q65 sym %u/85 tone=%u interval_ticks=%u",
+			(unsigned)(q65_symbol_idx + 1), (unsigned)symbol, (unsigned)q65_last_interval_ticks);
+		
+		q65_symbol_idx++;
+	} else {
+		q65_active = 0;
+		fsk_initialized = 0;
+		pll_restore_center();
+		if (rf.mode == MODE_Q65_CW2_BEACON) {
+			q65_mode7_gap_beep = 1;
+			q65_mode7_beep_ticks = 0;
+			PLL(set_rflevel)(0, 0); // Gap tone is keyed in every_1sec()
+		} else {
+			PLL(set_rflevel)(0, 0); // Mute RF
+		}
+		DEBUG(PLL, "Q65 Tx Complete");
+	}
+}
+
+static uint16_t q65_next_interval_ticks(void) {
+	uint16_t ticks = q65_symbol_tick_base;
+	q65_symbol_tick_accum += q65_symbol_tick_rem;
+	if (q65_symbol_tick_accum >= 85) {
+		q65_symbol_tick_accum -= 85;
+		ticks++;
+	}
+	if (ticks == 0) {
+		ticks = 1;
+	}
+	return ticks;
+}
+
+static uint8_t q65_slot_period_sec(void) {
+	return cf.q65_period;
+}
+
+// Q65 transmit duration is shorter than slot period.
+// Values are in 0.1s units from WSJT-X conventions:
+// 15s -> 12.8s, 30s -> 25.5s, 60s -> 51.0s, 120s -> 113.3s
+static uint16_t q65_tx_window_ticks(uint8_t period) {
+	uint16_t tenths = 510; // default for 60s
+	if (period == 15) {
+		tenths = 128;
+	} else if (period == 30) {
+		tenths = 255;
+	} else if (period == 60) {
+		tenths = 510;
+	} else if (period == 120) {
+		tenths = 1133;
+	}
+	// Convert 0.1s units to timer ticks with rounding.
+	return (uint16_t)(((uint32_t)tenths * (uint32_t)t1sec + 5) / 10);
+}
+
+static void q65_prepare_rf_path(void) {
+	// Cancel any pending CW envelope operations that could drop RF mid-Q65 frame.
+	opdelay = 0;
+	delayed_op = CARRIER_NOP;
+	intcnt = 0;
+	q65_mode7_cw_active = 0;
+	q65_mode7_cw_deadline = 0;
+	q65_repeat_15_pending = 0;
+	q65_mode7_gap_beep = 0;
+	q65_mode7_beep_ticks = 0;
+#if CW_BEACON
+	cw_repeat_limit = 0;
+	cw_repeat_count = 0;
+	cw_force_carrier = 0;
+	cw_reset_keyer_state();
+#endif
+}
+
+static void q65_start_frame(void) {
+	uint8_t period = cf.q65_period;
+	if (period != 15 && period != 30 && period != 60 && period != 120) {
+		period = 30;
+	}
+	uint16_t total_ticks = q65_tx_window_ticks(period);
+	q65_prepare_rf_path();
+	q65_symbol_idx = 0;
+	q65_symbol_ticks = period; // Legacy display/diagnostic field
+	q65_symbol_tick_base = total_ticks / 85;
+	q65_symbol_tick_rem = total_ticks % 85;
+	q65_symbol_tick_accum = 0;
+	q65_last_interval_ticks = 0;
+	q65_tick_counter = 1; // trigger first symbol instantly
+	q65_active = 1;
+	fsk_initialized = 0;
+	PLL(set_rflevel)(1, rf.level);
+}
 
 
 
@@ -215,6 +408,11 @@ PLL_t	PLL;
 #define EEPROM_TEXT3	300    	// EEPROM location for Beacon text
 #define EEPROM_TXTEND	400	// Room for 400 Bytes message
 #define TEXT_MAXLEN		98
+
+/* cw_start() delay arg is in dot-length units (~1200/WPM ms each) */
+#define CW_DELAY_STARTUP	20	/* ~5 s before first character at boot */
+#define CW_DELAY_TEXT		5	/* after cw text entry or mode change to CW */
+#define CW_DELAY_MODE7		1	/* mode 7 CW period start */
 
 #define EEPROM_HOURS	410
 #define EEPROM_PWRON	414
@@ -338,10 +536,12 @@ void key_cw(uint8_t offon) {
 	} else {
 		if (cf.t2 > 0) {
 			rf_envelope(CARRIER_KEYOFF);
-			delayed_op = CARRIER_RFOFF;  opdelay = cf.t2;
+			delayed_op = (rf.mode == MODE_CW_RFON) ? CARRIER_NOP : CARRIER_RFOFF;  opdelay = cf.t2;
 		} else { // t2 <= 0
 			rf_envelope(CARRIER_KEYOFF);
-			rf_envelope(CARRIER_RFOFF);
+			if (rf.mode != MODE_CW_RFON) {
+				rf_envelope(CARRIER_RFOFF);
+			}
 		}
 	}
 }
@@ -371,16 +571,63 @@ struct t_mtab morsetab[] = {
 
 
 #if CW_BEACON
+static void cw_reset_keyer_state(void) {
+	key_down = 0;
+	cw_bits = 1;
+	opdelay = 0;
+	delayed_op = CARRIER_NOP;
+	softint_timer = 0;
+}
 
-void cw_start(uint8_t type, uint8_t *msg, uint8_t delay) {
-	uint8_t cw_wpm;
-	cw_wpm = cf.cw_speed;
+static uint8_t cw_is_active(void) {
+	if (q65_mode7_cw_active)
+		return 1;
+	if (!(rf.mode & MODE_BEACON_BIT))
+		return 0;
+	if (intcnt)
+		return 1;
+	if (softint_timer)
+		return 1;
+	if (key_down)
+		return 1;
+	if (cw_bits != 1)
+		return 1;
+	return 0;
+}
+
+static void cw_update_dotlen(void) {
+	uint8_t cw_wpm = cf.cw_speed;
+
 	if (cw_wpm < 5 || cw_wpm > 50)
 		cw_wpm = 12;
-	dotlen = ((t1sec+t1sec/5)/cw_wpm);  // 1200 ms per dot length
+	dotlen = ((t1sec + t1sec / 5) / cw_wpm);
+}
+
+static uint8_t cw_read_byte(void) {
+	uint8_t *addr = (uint8_t *)(uintptr_t)cw_msg_addr;
+	switch (cw_msgtype) {
+		case MSGTYPE_EEPROM:	return eeprom_read_byte(addr);	break;
+		case MSGTYPE_PGMMEM:	return pgm_read_byte(addr);	break;
+		case MSGTYPE_RAM:		return *addr;	break;
+	}
+	return (' ');
+}
+
+void cw_start(uint8_t type, uint8_t *msg, uint8_t delay) {
+	if (rf.mode == MODE_Q65_BEACON ||
+		(rf.mode == MODE_Q65_CW2_BEACON && !q65_allow_cw_start)) {
+		intcnt = 0;
+		return;
+	}
+	cw_update_dotlen();
 
 	cw_msgtype = type;
-	cw_msgp = cw_msgstart = msg;
+	cw_msg_base = (uint16_t)(uintptr_t)msg;
+	cw_msg_addr = cw_msg_base;
+	cw_force_carrier = 0;
+	cw_repeat_count = 0;
+	cw_reset_keyer_state();
+	key_cw(0);
 	
 	if (delay == 0)		//  Delay can't be zero as this stops interrupts and CW is disabled
 		delay = 5;
@@ -391,40 +638,45 @@ void cw_start(uint8_t type, uint8_t *msg, uint8_t delay) {
 
 void cw_stop(uint8_t rfon) {
 		intcnt = dotlen = 0;		// Disable CW Mode
+		cw_force_carrier = 0;
+		cw_repeat_limit = 0;
+		cw_repeat_count = 0;
+		cw_reset_keyer_state();
 		key_cw(rfon);				// Carrier ON
 }
 	
-uint8_t cw_getchar(void)
-{
-	switch (cw_msgtype) {
-		case MSGTYPE_EEPROM:	return (eeprom_read_byte(cw_msgp));	break;
-		case MSGTYPE_PGMMEM:	return (pgm_read_byte(cw_msgp));	break;
-		case MSGTYPE_RAM:		return (*cw_msgp);	break;
-	}
-	return (' ');
-}
-
 uint8_t get_next(void)
 {
 	uint8_t c;
 
-	c = cw_getchar();
+	if (cw_force_carrier) {
+		return '^';
+	}
 
-	// EEPROM Messages wrap automatically, and others will stop in idle
-	// waiting for next mode to start.   This is mainly for CW acknowledgment
-	// messages which should not repeat
-	//
+	do {
+		c = cw_read_byte();
+		cw_msg_addr++;
+	} while (c == 0x08);
+
 	if (c == '~')		// Indefinite carrier off
 		return '_';
 	if (c == (char)0) {  // Wrap message
-		cw_msgp = cw_msgstart;
-		c = cw_getchar();
+		if (cw_repeat_limit) {
+			cw_repeat_count++;
+			if (cw_repeat_count >= cw_repeat_limit) {
+				cw_repeat_limit = 0;
+				cw_force_carrier = 1;
+				return '^';
+			}
+		}
+		cw_msg_addr = cw_msg_base;
+		do {
+			c = cw_read_byte();
+			cw_msg_addr++;
+		} while (c == 0x08);
 		if (c == 0)
 			c = ' ';
-		else
-			cw_msgp++;
-	} else
-		cw_msgp++;
+	}
 	
 	return c;
 }
@@ -543,10 +795,24 @@ void save_config() {
 }
 
 void set_freq(uint32_t freq) {
-	// Disable all timer operations
-	softint_timer = 0;
-	intcnt = 0;
-	opdelay = 0;
+#if CW_BEACON
+	uint8_t preserve_cw = cw_is_active();
+	uint16_t save_intcnt = intcnt;
+	uint8_t save_softint = softint_timer;
+	uint8_t save_opdelay = opdelay;
+	uint8_t save_delayed_op = delayed_op;
+#endif
+
+	// Disable timer operations unless CW is mid-message (PLL reprogram only)
+#if CW_BEACON
+	if (!preserve_cw) {
+#else
+	if (1) {
+#endif
+		softint_timer = 0;
+		intcnt = 0;
+		opdelay = 0;
+	}
 	DEBUG(PLL>3, "set_freq(%lu)", freq);
 
 	// We may have been powered down previously and SPI mode disabled.  Ensure SPI mode
@@ -579,9 +845,15 @@ void set_freq(uint32_t freq) {
 	} 
 
 	PLL(set_freq)(freq);		// Initialize PLL
-	
+
 #if CW_BEACON
-	cw_start(MSGTYPE_EEPROM, (uint8_t *)EEPROM_TEXT1, 20);
+	cw_update_dotlen();
+	if (preserve_cw) {
+		intcnt = save_intcnt;
+		softint_timer = save_softint;
+		opdelay = save_opdelay;
+		delayed_op = save_delayed_op;
+	}
 #endif
 
 	// If we are running in LO mode then set LED2 (external RF enable)
@@ -608,6 +880,20 @@ ISR(TIMER1_COMPA_vect)
 // Timer callback interrupt, called from soft serial timer interrupt routine
 ISR(TIMER2_COMPA_vect) // Timer1 compare match interrupt
 {
+	if (q65_mode7_beep_ticks && --q65_mode7_beep_ticks == 0) {
+		if (rf.mode == MODE_Q65_CW2_BEACON && q65_mode7_gap_beep && !q65_active && !q65_mode7_cw_active) {
+			PLL(set_rflevel)(0, 0);
+		}
+	}
+
+	if (q65_active) {
+		if (--q65_tick_counter == 0) {
+			q65_tick_counter = q65_next_interval_ticks();
+			q65_last_interval_ticks = q65_tick_counter;
+			softint_q65_step = 1;
+		}
+	}
+
 	if (--ticks == 0) {
 		ticks = t1sec;		// Reset 1sec counter for next cycle
 		softint_1sec++;
@@ -768,29 +1054,54 @@ void cmd_help() {
 		PRINTLN("cal               TCXO Frequency calibration");
 #endif
 		PRINTLN("show              Display current config");
-		PRINTLN("default		   Reset configuration to default");
-
+		PRINTLN("default           Reset configuration to default");
+		PRINTLN("mode #            Set Channel Mode (0-3: LO/CW, 5: Sweep, 6: Q65, 7: Q65+CW2)");
+		PRINTLN("q65               Display Q65 beacon settings and sub-commands");
+		PRINTLN("q65 txnow         Start repeating from now");
+		PRINTLN("q65 reset [keepmode] Reset Q65 settings");
 }
 
 void cmd_cwtext(int16_t arg) {
 	uint8_t key, *ptr;
 	uint8_t  cnt;
+	char text_buf[TEXT_MAXLEN + 1];
 	
-	ptr = (uint8_t *) (arg ? EEPROM_TEXT2: EEPROM_TEXT1);
 	cnt = 0;
 
 	PRINT("\n\rText: ");
 
-	while ((key = getchar()) != (char)0 && ++cnt < TEXT_MAXLEN) {
+	/* Ignore backspace/DEL and other control chars (stored 0x08 caused garbled CW) */
+	while ((key = getchar()) != (char)0 && cnt < TEXT_MAXLEN) {
 		if (key == '\n' || key == '\r')
-		break;
+			break;
+		if (key == '\b' || key == 0x7f) {
+			if (cnt > 0) {
+				cnt--;
+				PRINT("\b \b");
+			}
+			continue;
+		}
+		if (key < 0x20)
+			continue;
 		if (key >= 'a' && key <= 'z')
-		key -= 32; // lower case -> upper case
-		eeprom_write_byte(ptr, key);
+			key -= 32; // lower case -> upper case
+		text_buf[cnt] = key;
 		putchar(key);
-		ptr++;
+		cnt++;
 	}
-	eeprom_write_byte(ptr, (uint8_t) 0);
+	
+	ptr = (uint8_t *) (arg ? EEPROM_TEXT2: EEPROM_TEXT1);
+	for (uint8_t i = 0; i < TEXT_MAXLEN; i++) {
+		eeprom_write_byte(ptr + i, (uint8_t) 0);
+	}
+	for (uint8_t i = 0; i < cnt; i++) {
+		eeprom_write_byte(ptr + i, text_buf[i]);
+	}
+#if CW_BEACON
+	if (!arg) {
+		cw_start(MSGTYPE_EEPROM, (uint8_t *)EEPROM_TEXT1, CW_DELAY_TEXT);
+	}
+#endif
 	PRINTLN("\nOK");
 }
 
@@ -870,10 +1181,10 @@ void cmd_diag() {
 		uint8_t  i, max;
 
 		PRINTLN("RF Freq:      %lu", rf.rf_freq);
-		PRINTLN("PLL Freq:     %12.3f", PLL.freq);
-		PRINTLN("R Freq:       %12.3f", PLL.ref);
-		PRINTLN("Freq Error:   %+.2f Hz", PLL.freqerr*1e6);
-		PRINTLN("  RDIV=%d, INT=%d, FRAC=%d, MOD=%d",
+		PRINTLN("PLL Freq:     %12.3f", (double)PLL.freq / 100000.0);
+		PRINTLN("R Freq:       %12.3f", (double)PLL.ref / 100000.0);
+		PRINTLN("Freq Error:   %+.2f Hz", (double)PLL.freqerr*1e6);
+		PRINTLN("  RDIV=%d, INT=%d, FRAC=%lu, MOD=%u",
 					PLL.RDIV, PLL.INT, PLL.FRAC1, PLL.MOD);
 		crlf();
 #if _ADF5355
@@ -1044,6 +1355,16 @@ void cmd_show_config() {
 	crlf();
 	PRINTLN("CW Speed=%d WPM  Gap=%d T1=%dms T2=%dms", cf.cw_speed, cf.gap, cf.t1, cf.t2);
 #endif
+	if (cf.q65_submode == 0xFF) {
+		PRINTLN("Q65 Submode=Custom  Spacing=%d.%02d Hz  Period=%ds  Mode=%d", 
+				cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100, 
+				cf.q65_period, cf.q65_beacon_tx_mode);
+	} else {
+		PRINTLN("Q65 Submode=%c  Spacing=%d.%02d Hz  Period=%ds  Mode=%d", 
+				'A' + cf.q65_submode,
+				cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100, 
+				cf.q65_period, cf.q65_beacon_tx_mode);
+	}
 
 	crlf();
 	wdt_reset();
@@ -1057,6 +1378,10 @@ void cmd_show_config() {
 			case 1:	PRINT("LO, RFON");	break;
 			case 2: PRINT("CW, RFKEY");	break;
 			case 3: PRINT("CW, RFON");	break;
+			case 5: PRINT("SWEEP");     break;
+			case 6: PRINT("Q65, BEACON"); break;
+			case 7: PRINT("Q65+CW, BEACON"); break;
+			default: PRINT("UNKNOWN");   break;
 		} 
 		putchar(')');
 
@@ -1177,6 +1502,147 @@ void exec_command(char *buf)
 	
 
 
+	if (strcasecmp_P(argv[0], PSTR("q65"))==0) {
+		if (strcasecmp_P(argv[1], PSTR("spacing"))==0) {
+			if (argc < 3) {
+				PRINTLN("Spacing: %d.%02d Hz", cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100);
+			} else {
+				cf.q65_tone_spacing = atol(argv[2]);
+				cf.q65_submode = 0xFF; // Set to Custom
+				save_config();
+				PRINTLN("Spacing set to %d.%02d Hz (Submode set to Custom)", cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100);
+			}
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("submode"))==0) {
+			if (argc < 3) {
+				if (cf.q65_submode == 0xFF) {
+					PRINTLN("Submode: Custom");
+				} else {
+					PRINTLN("Submode: %c", 'A' + cf.q65_submode);
+				}
+			} else {
+				char c = toupper((unsigned char)argv[2][0]);
+				uint8_t max_submode = (cf.q65_period == 15) ? 2 : (cf.q65_period == 30) ? 3 : 4;
+				if (c >= 'A' && c <= ('A' + max_submode)) {
+					cf.q65_submode = c - 'A';
+					update_q65_spacing();
+					save_config();
+					PRINTLN("Submode set to %c (Spacing: %d.%02d Hz)", c, cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100);
+				} else if (strcasecmp_P(argv[2], PSTR("custom"))==0) {
+					cf.q65_submode = 0xFF;
+					save_config();
+					PRINTLN("Submode set to Custom");
+				} else {
+					PRINTLN("Invalid submode for %ds period (use A-%c or custom)", cf.q65_period, 'A' + max_submode);
+				}
+			}
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("period"))==0) {
+			if (argc < 3) {
+				PRINTLN("Period: %d s", cf.q65_period);
+			} else {
+				uint8_t period = atol(argv[2]);
+				if (period == 15 || period == 30 || period == 60 || period == 120) {
+					cf.q65_period = period;
+					update_q65_spacing();
+					save_config();
+					if (cf.q65_submode == 0xFF) {
+						PRINTLN("Period set to %d s (Custom spacing: %d.%02d Hz)", cf.q65_period, cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100);
+					} else {
+						PRINTLN("Period set to %d s (Submode %c, Spacing: %d.%02d Hz)", cf.q65_period, 'A' + cf.q65_submode, cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100);
+					}
+				} else {
+					PRINTLN("Invalid period (use 15, 30, 60, or 120)");
+				}
+			}
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("mode"))==0) {
+			if (argc < 3) {
+				PRINTLN("Mode: %d (%s)", cf.q65_beacon_tx_mode, q65_mode_desc(cf.q65_beacon_tx_mode));
+			} else {
+				uint8_t mode = atol(argv[2]);
+				if (mode <= 3) {
+					cf.q65_beacon_tx_mode = mode;
+					save_config();
+					PRINTLN("Mode set to %d (%s)", cf.q65_beacon_tx_mode, q65_mode_desc(cf.q65_beacon_tx_mode));
+				} else {
+					PRINTLN("Invalid mode (use 0=Off, 1=Even, 2=Odd, 3=Every)");
+				}
+			}
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("sdreset"))==0) {
+			if (argc < 3) {
+				PRINTLN("SD Reset: %d (%s)", q65_sdreset_val, q65_sdreset_val ? "Disabled" : "Enabled");
+			} else {
+				q65_sdreset_val = atol(argv[2]);
+				fsk_initialized = 0; // Force re-initialization on next write
+				PRINTLN("SD Reset set to %d (%s)", q65_sdreset_val, q65_sdreset_val ? "Disabled" : "Enabled");
+			}
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("debug"))==0) {
+			if (argc < 3) {
+				PRINTLN("Debug no-GPS: %d (%s)", q65_debug_no_gps, q65_debug_no_gps ? "On" : "Off");
+			} else {
+				q65_debug_no_gps = atol(argv[2]) ? 1 : 0;
+				PRINTLN("Debug no-GPS set to %d (%s)", q65_debug_no_gps, q65_debug_no_gps ? "On" : "Off");
+			}
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("txnow"))==0) {
+			if (rf.mode != MODE_Q65_BEACON && rf.mode != MODE_Q65_CW2_BEACON) {
+				PRINTLN("Q65 txnow requires mode 6 or 7");
+				return;
+			}
+			q65_txnow_repeat = 1;
+			if (q65_active) {
+				PRINTLN("Q65 transmission already active");
+				return;
+			}
+			q65_mode7_phase = (rf.mode == MODE_Q65_CW2_BEACON) ? 1 : 0;
+			q65_start_frame();
+			if (rf.mode != MODE_Q65_CW2_BEACON && q65_slot_period_sec() == 15) {
+				q65_repeat_15_pending = 1;
+			}
+			hr_cnt = 0;
+			PRINTLN("Q65 repeat started");
+			DEBUG(PLL, "Q65 ticks total=%u base=%u rem=%u",
+				(unsigned)q65_symbol_tick_base * 85u + (unsigned)q65_symbol_tick_rem,
+				(unsigned)q65_symbol_tick_base, (unsigned)q65_symbol_tick_rem);
+			return;
+		}
+		if (strcasecmp_P(argv[1], PSTR("reset"))==0) {
+			uint8_t keep_mode = 0;
+			if (argc >= 3 && strcasecmp_P(argv[2], PSTR("keepmode"))==0) {
+				keep_mode = 1;
+			}
+			q65_reset_defaults(keep_mode);
+			fsk_initialized = 0;
+			save_config();
+			if (keep_mode) {
+				PRINTLN("Q65 reset done (mode kept: %d %s)", cf.q65_beacon_tx_mode, q65_mode_desc(cf.q65_beacon_tx_mode));
+			} else {
+				PRINTLN("Q65 reset done (B/30s/mode off)");
+			}
+			return;
+		}
+		PRINTLN("Q65 Beacon Settings:");
+		if (cf.q65_submode == 0xFF) {
+			PRINTLN("  Submode: Custom");
+		} else {
+			PRINTLN("  Submode: %c", 'A' + cf.q65_submode);
+		}
+		PRINTLN("  Spacing: %d.%02d Hz (q65 spacing <val_100th_Hz>)", cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100);
+		PRINTLN("  Period:  %d s (q65 period <15|30|60|120>)", cf.q65_period);
+		PRINTLN("  Mode:    %d (%s) (q65 mode <0-3>)", cf.q65_beacon_tx_mode, q65_mode_desc(cf.q65_beacon_tx_mode));
+		PRINTLN("  SD Reset:%d (%s) (q65 sdreset <0|1>)", q65_sdreset_val, q65_sdreset_val ? "Disabled" : "Enabled");
+		PRINTLN("  Debug:   %d (%s) (q65 debug <0|1>)", q65_debug_no_gps, q65_debug_no_gps ? "No-GPS ON" : "No-GPS OFF");
+		return;
+	} else
 	if (strcasecmp_P(argv[0], PSTR("debug"))==0) {
 		cmd_debug(argc, argv);		return;
 	} else
@@ -1235,9 +1701,32 @@ void exec_command(char *buf)
 			goto reload;
 		} else
 		if (strcasecmp_P(argv[0], PSTR("mode"))==0) {
-			rf.mode = intarg & 3;
-			intcnt = TIME_1SEC*5;	// Enable CW interrupts after 5 secs
-			goto reload;
+			if (intarg >= 0 && intarg <= 7) {
+				rf.mode = intarg;
+				if (rf.mode != MODE_Q65_BEACON && rf.mode != MODE_Q65_CW2_BEACON) {
+					q65_active = 0;
+					q65_txnow_repeat = 0;
+					q65_mode7_phase = 0;
+					q65_mode7_cw_active = 0;
+					q65_mode7_cw_deadline = 0;
+					q65_repeat_15_pending = 0;
+					q65_mode7_gap_beep = 0;
+					q65_mode7_beep_ticks = 0;
+#if CW_BEACON
+					cw_repeat_limit = 0;
+					cw_force_carrier = 0;
+#endif
+				}
+				if (rf.mode == MODE_Q65_BEACON || rf.mode == MODE_Q65_CW2_BEACON) {
+					intcnt = dotlen = 0; // Disable CW
+				} else if (rf.mode & MODE_BEACON_BIT) {
+					cw_start(MSGTYPE_EEPROM, (uint8_t *)EEPROM_TEXT1, CW_DELAY_TEXT);
+				}
+				goto reload;
+			} else {
+				PRINTLN("Invalid mode (0-3, 5=Sweep, 6=Q65, 7=Q65+CW2)");
+				return;
+			}
 		} else
 		if (strcasecmp_P(argv[0], PSTR("multiplier"))==0) {
 			rf.mult = intarg?intarg:1;  
@@ -1291,6 +1780,8 @@ void exec_command(char *buf)
 		return;
 	}
 	if (strcasecmp_P(argv[0], PSTR("default"))==0) {
+		q65_reset_defaults(0);
+		save_config();
 		default_config();
 		goto reload;
 	}
@@ -1324,6 +1815,93 @@ static void diag_OFF() {
 }
 
 
+void update_q65_spacing() {
+	if (cf.q65_period != 15 && cf.q65_period != 30 && cf.q65_period != 60 && cf.q65_period != 120) {
+		cf.q65_period = 30;
+	}
+	if (cf.q65_submode == 0xFF) {
+		return;
+	}
+	// Clamp to valid submode for the selected period.
+	// Q65-15 supports A-C, Q65-30 supports A-D, Q65-60 and Q65-120 support A-E.
+	if (cf.q65_period == 15 && cf.q65_submode > 2) {
+		cf.q65_submode = 2;
+	}
+	if (cf.q65_period == 30 && cf.q65_submode > 3) {
+		cf.q65_submode = 3;
+	}
+	if ((cf.q65_period == 60 || cf.q65_period == 120) && cf.q65_submode > 4) {
+		cf.q65_submode = 4;
+	}
+	uint16_t spacing = 667; // Default
+	if (cf.q65_period == 30) {
+		switch (cf.q65_submode) {
+			case 0: spacing = 333; break;
+			case 1: spacing = 667; break;
+			case 2: spacing = 1333; break;
+			case 3: spacing = 2667; break;
+		}
+	} else if (cf.q65_period == 15) {
+		switch (cf.q65_submode) {
+			case 0: spacing = 667; break;
+			case 1: spacing = 1333; break;
+			case 2: spacing = 2667; break;
+		}
+	} else if (cf.q65_period == 60) {
+		switch (cf.q65_submode) {
+			case 0: spacing = 167; break;
+			case 1: spacing = 333; break;
+			case 2: spacing = 667; break;
+			case 3: spacing = 1333; break;
+			case 4: spacing = 2667; break;
+		}
+	} else if (cf.q65_period == 120) {
+		switch (cf.q65_submode) {
+			case 0: spacing = 75; break;
+			case 1: spacing = 150; break;
+			case 2: spacing = 300; break;
+			case 3: spacing = 600; break;
+			case 4: spacing = 1200; break;
+		}
+	}
+	cf.q65_tone_spacing = spacing;
+}
+
+static uint8_t validate_q65_config(void) {
+	uint8_t changed = 0;
+
+	if (cf.q65_period != 15 && cf.q65_period != 30 && cf.q65_period != 60 && cf.q65_period != 120) {
+		cf.q65_period = 30;
+		changed = 1;
+	}
+
+	if (cf.q65_submode != 0xFF && cf.q65_submode > 4) {
+		cf.q65_submode = 1; // Default to B
+		changed = 1;
+	}
+
+	if (cf.q65_beacon_tx_mode > 3) {
+		cf.q65_beacon_tx_mode = 0; // Safe default is Off
+		changed = 1;
+	}
+
+	if (cf.q65_submode == 0xFF) {
+		if (cf.q65_tone_spacing < 10 || cf.q65_tone_spacing > 5000) {
+			cf.q65_tone_spacing = 667;
+			changed = 1;
+		}
+	} else {
+		uint16_t spacing_before = cf.q65_tone_spacing;
+		update_q65_spacing();
+		if (cf.q65_tone_spacing != spacing_before) {
+			changed = 1;
+		}
+	}
+
+	return changed;
+}
+
+
 void load_config() {
 
 	eeprom_read_block(&cf,	(char *)(EEPROM_CONF),	sizeof(cf));
@@ -1332,6 +1910,7 @@ void load_config() {
 
 	if (cf.magic != ZLPLL_MAGIC) {
 		cf.magic = ZLPLL_MAGIC;
+		q65_reset_defaults(0);
 		cf.ext_ref = 1000000;
 		cf.max_doubler = 32;
 		cf.charge_pump = 3;
@@ -1342,7 +1921,7 @@ void load_config() {
 		cf.csr = 0;
 		cf.cw_speed = 12;	// wpm
 		cf.t1 = 0;			// ms
-		cf.t2 = 5;			// ms
+		cf.t2 = 0;			// ms
 		cf.gap = 0;
 #if PWM_ENABLE
 		cf.pwmval = 2002;
@@ -1353,6 +1932,9 @@ void load_config() {
 		cf.maxmod = 4096;
 #endif
 		PRINTLN("Factory Defaults Loaded");
+		save_config();
+	} else if (validate_q65_config()) {
+		PRINTLN("Q65 config corrected (invalid EEPROM values)");
 		save_config();
 	}
 }
@@ -1462,6 +2044,131 @@ void every_1sec() {
 	uint8_t  pll_locked, extref_ok, next_state;
 	uint16_t reflevel;
 #endif
+	uint8_t trigger = 0;
+	uint16_t slot = 0;
+	uint8_t on_slot_boundary = 0;
+
+	hr_cnt++;
+
+	if (q65_mode7_cw_active && cw_force_carrier) {
+#if CW_BEACON
+		cw_stop(0);
+#endif
+		q65_mode7_cw_active = 0;
+		q65_mode7_cw_deadline = 0;
+		q65_mode7_gap_beep = 1;
+		q65_mode7_beep_ticks = 0;
+	}
+
+	if (q65_mode7_cw_active && hr_cnt >= q65_mode7_cw_deadline) {
+#if CW_BEACON
+		cw_stop(1);
+#endif
+		q65_mode7_gap_beep = 1;
+		q65_mode7_beep_ticks = 0;
+		PLL(set_rflevel)(0, 0);
+		q65_mode7_cw_active = 0;
+	}
+
+	// Check Q65 Beacon trigger (GPS locked timing or debug no-GPS timing)
+	if ((rf.mode == MODE_Q65_BEACON || rf.mode == MODE_Q65_CW2_BEACON) && cf.q65_beacon_tx_mode > 0 && !q65_active) {
+		uint8_t slot_period = q65_slot_period_sec();
+		uint8_t repeat_override = 0;
+		if (q65_txnow_repeat && slot_period && (hr_cnt % slot_period) == 0) {
+			on_slot_boundary = 1;
+			slot = hr_cnt / slot_period;
+		}
+
+		if (gps_synced) {
+			if (slot_period == 60) {
+				if (gps_second == 0) {
+					on_slot_boundary = 1;
+					slot = gps_minute;
+				}
+			} else if (slot_period == 30) {
+				if (gps_second == 0 || gps_second == 30) {
+					on_slot_boundary = 1;
+					slot = (uint16_t)gps_minute * 2 + (gps_second / 30);
+				}
+			} else if (slot_period == 15) {
+				if ((gps_second % 15) == 0) {
+					on_slot_boundary = 1;
+					slot = (uint16_t)gps_minute * 4 + (gps_second / 15);
+				}
+			} else if (slot_period == 120) {
+				if (gps_second == 0 && (gps_minute % 2) == 0) {
+					on_slot_boundary = 1;
+					slot = gps_minute / 2;
+				}
+			}
+		} else if (q65_debug_no_gps) {
+			if (slot_period && (hr_cnt % slot_period) == 0) {
+				on_slot_boundary = 1;
+				slot = hr_cnt / slot_period;
+			}
+		}
+		
+		if (on_slot_boundary) {
+			if (rf.mode == MODE_Q65_CW2_BEACON) {
+				// Mode 7 uses its own deterministic phase scheduler and should
+				// run every slot boundary regardless of even/odd tx mode setting.
+				trigger = 1;
+			} else if (slot_period == 15 && q65_repeat_15_pending) {
+				q65_repeat_15_pending = 0;
+				repeat_override = 1;
+				trigger = 1;
+			} else if (cf.q65_beacon_tx_mode == 3 ||
+				(cf.q65_beacon_tx_mode == 1 && (slot % 2 == 0)) ||
+				(cf.q65_beacon_tx_mode == 2 && (slot % 2 == 1))) {
+				trigger = 1;
+			}
+		}
+		
+		if (trigger) {
+			q65_mode7_gap_beep = 0;
+			q65_mode7_beep_ticks = 0;
+			if (rf.mode == MODE_Q65_CW2_BEACON && q65_mode7_phase == 1) {
+#if CW_BEACON
+				q65_prepare_rf_path();
+				q65_allow_cw_start = 1;
+				cw_repeat_limit = 2;
+				cw_start(MSGTYPE_EEPROM, (uint8_t *)EEPROM_TEXT1, CW_DELAY_MODE7);
+				q65_allow_cw_start = 0;
+				q65_mode7_cw_active = 1;
+				q65_mode7_cw_deadline = hr_cnt + slot_period;
+				DEBUG(PLL, "Q65/CW2 CW period started slot=%u", (unsigned)slot);
+#endif
+			} else {
+				q65_start_frame();
+				if (gps_synced) {
+					DEBUG(PLL, "Q65 Tx Started at %02d:%02d:%02d", gps_hour, gps_minute, gps_second);
+				} else {
+					DEBUG(PLL, "Q65 Tx Started (Debug no-GPS) t=%lus slot=%u", (unsigned long)hr_cnt, (unsigned)slot);
+				}
+				DEBUG(PLL, "Q65 ticks total=%u base=%u rem=%u",
+					(unsigned)q65_symbol_tick_base * 85u + (unsigned)q65_symbol_tick_rem,
+					(unsigned)q65_symbol_tick_base, (unsigned)q65_symbol_tick_rem);
+			}
+			if (rf.mode != MODE_Q65_CW2_BEACON && slot_period == 15 && !repeat_override) {
+				q65_repeat_15_pending = 1;
+			}
+			if (rf.mode == MODE_Q65_CW2_BEACON) {
+				q65_mode7_phase++;
+				if (q65_mode7_phase > 1) {
+					q65_mode7_phase = 0;
+				}
+			}
+		}
+	}
+
+	if (rf.mode == MODE_Q65_CW2_BEACON && q65_mode7_gap_beep && !q65_active && !q65_mode7_cw_active) {
+		uint16_t on_ticks = t1sec / 4;
+		if (on_ticks == 0) {
+			on_ticks = 1;
+		}
+		PLL(set_rflevel)(1, rf.level);
+		q65_mode7_beep_ticks = on_ticks;
+	}
 	
 	
 #if _ADF5355
@@ -1570,6 +2277,7 @@ main(void) {
 	uint8_t  show_prompt;
 	char cmdbuf[CMDLEN+1], *cmdp;
 	uint8_t  ch;
+	uint8_t  startup_mode;
 
 	wdt_enable(WDTO_2S);
 	wdt_reset();
@@ -1610,7 +2318,7 @@ main(void) {
 	// --------------------------------------------------------------------------
 
 	PRINTLN("ZLPLL Local Oscillator Rev " VERSION);
-	PRINTLN("(C)2008 - 2022 Wayne Knowles ZL2BKC, 2023 - 2025 Simon Eatough ZL2BRG");
+	PRINTLN("(C)2008 - 2022 Wayne Knowles ZL2BKC, 2023 - 2026  Simon Eatough ZL2BRG");
 
 	
 	// --------------------------------------------------------------------------
@@ -1618,23 +2326,9 @@ main(void) {
 	// --------------------------------------------------------------------------	
 	SPI_Init();
 
-	cw_start(MSGTYPE_EEPROM, (uint8_t *)EEPROM_TEXT1, 20);
-	opdelay = intcnt = 0;		// CW Off for now
+	opdelay = intcnt = 0;		// CW off during startup/diagnostics
 	
-	// --------------------------------------------------------------------------
-	//  Initialize LCD Interface over I2C
-	// --------------------------------------------------------------------------
-	lcd_active = 0; //lcdInit();
-	wdt_reset();
-	if (lcd_active) {
-		lcdPrintString_P(PSTR("ZLPLL Rev " VERSION));
-		wdt_reset();
-		PRINTLN("LCD Found (addr=0x%X)", lcd_active);
-	}
-
 	load_config();	
-	dial_init();
-	menu_init();
 #if PWM_ENABLE
 	PWM_set(cf.pwmval, cf.pwmtop);
 #endif
@@ -1673,24 +2367,38 @@ main(void) {
 //	TIMSK1 = _BV(OCIE1A); 		// Enable timer interrupt
 	//--------------------------------------------------------------------------
 
-	cmd_channel(channel);		// Reload this time with RF enabled		
+	cmd_channel(channel);		// Reload channel defaults
+	startup_mode = rf.mode;		// Preserve saved mode from EEPROM
+	rf.mode = MODE_LO_RFOFF;	// Start muted for clean RF startup
 	set_freq(rf.rf_freq);
+	if (startup_mode != MODE_LO_RFOFF) {
+		rf.mode = startup_mode;	// Restore user-selected startup mode
+		set_freq(rf.rf_freq);
+#if CW_BEACON
+		if (rf.mode == MODE_CW_RFKEY || rf.mode == MODE_CW_RFON) {
+			cw_start(MSGTYPE_EEPROM, (uint8_t *)EEPROM_TEXT1, CW_DELAY_STARTUP);
+		}
+#endif
+	}
+	PRINTLN("Startup CH%u F=%lu L=%u M=%u", channel, rf.rf_freq, rf.level, rf.mode);
+	if (rf.mode == MODE_Q65_BEACON || rf.mode == MODE_Q65_CW2_BEACON) {
+		if (cf.q65_submode == 0xFF) {
+			PRINTLN("Q65 startup: Custom %d.%02dHz P=%us TxMode=%u",
+				cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100,
+				cf.q65_period, cf.q65_beacon_tx_mode);
+		} else {
+			PRINTLN("Q65 startup: %c %d.%02dHz P=%us TxMode=%u",
+				'A' + cf.q65_submode,
+				cf.q65_tone_spacing / 100, cf.q65_tone_spacing % 100,
+				cf.q65_period, cf.q65_beacon_tx_mode);
+		}
+	}
 	//TCNT0 = 0;		
 	
 	cmdp = cmdbuf;
 	show_prompt=1;
 	softint_timer = softint_1sec = 0;
 		
-	// Display frequency and level on LCD (if active)
-	if (lcd_active) {
-		lcdClear();
-		sprintf_P(cmdbuf, PSTR("%lu MHz"), rf.rf_freq);
-		lcdPrintString(cmdbuf);
-		lcdGotoXY(0,1);
-		sprintf_P(cmdbuf, PSTR("Level: %d"), rf.level);
-		lcdPrintString(cmdbuf);	
-	}
-
 	I2C_Start();
 	
 	while (1) {
@@ -1700,24 +2408,21 @@ main(void) {
 			timer_callback();
 			softint_timer--;
 		} else
+		if (softint_q65_step) {
+			softint_q65_step = 0;
+			q65_next_symbol();
+		} else
 		if (softint_1sec) {
 			every_1sec();			// health checks every second
 			softint_1sec--;
 			
 			ch = chan_read(PIN_CHANSW);
-			if (ch != channel) {
+			if (ch != channel && !q65_active) {
 				channel = ch;
 				DEBUG(CHAN, "Channel=%d", channel);
 				cmd_channel(channel);
 				set_freq(rf.rf_freq);
 			}
-		}
-
-		//  Only poll encoder if LCD is detected.  Reduces potential EMI issues
-		if (lcd_active) {
-			key = dial_read();
-			if (key)
-				menu_event(key);
 		}
 
 		if (show_prompt) {
@@ -1727,37 +2432,59 @@ main(void) {
 
 		I2C_check();
 		
+		static uint8_t is_gps_sentence = 0;
 		if (USART_rxready()) {
 			key = getchar();
+			if (cmdp == cmdbuf) {
+				if (key == '$') {
+					is_gps_sentence = 1;
+				} else {
+					is_gps_sentence = 0;
+				}
+			}
+			
 			if (key == '\n' || key == '\r') {  // Newline
-				putchar('\n');
 				*cmdp = (char)0;
-				// Sanitize input buffer before executing the command
-				uint8_t valid = 1;
-				for (char *p = cmdbuf; *p; ++p) {
-					if (!isprint((unsigned char)*p) && *p != ' ') {
-						PRINTLN("Invalid input detected. Command aborted.");
-						cmdp = cmdbuf; // Reset buffer
-						show_prompt = 1;
-						valid = 0;
-						break;
+				if (is_gps_sentence) {
+					parse_gps_nmea(cmdbuf);
+					cmdp = cmdbuf;
+					is_gps_sentence = 0;
+				} else {
+					putchar('\n');
+					// Sanitize input buffer before executing the command
+					uint8_t valid = 1;
+					for (char *p = cmdbuf; *p; ++p) {
+						if (!isprint((unsigned char)*p) && *p != ' ') {
+							PRINTLN("Invalid input detected. Command aborted.");
+							cmdp = cmdbuf; // Reset buffer
+							show_prompt = 1;
+							valid = 0;
+							break;
+						}
+					}
+					if (valid) {
+						exec_command(cmdbuf);
+						show_prompt = 1;		// Display prompt
+						cmdp = cmdbuf;
 					}
 				}
-				if (valid) {
-					exec_command(cmdbuf);
-					show_prompt = 1;		// Display prompt
-					cmdp = cmdbuf;
-				}
 			} else if ((key == (char)0x08 || key == (char)0x7F) && cmdp > cmdbuf) { // Backspace
-				cmdp--; // Move pointer back
-				PRINT("\b \b"); // Erase last character on screen
+				if (!is_gps_sentence) {
+					cmdp--; // Move pointer back
+					PRINT("\b \b"); // Erase last character on screen
+				} else {
+					cmdp--;
+				}
 			} else if (key == (char) 3) { // ^C
 				cmdp = cmdbuf;
+				is_gps_sentence = 0;
 				PRINTLN("*CANCEL*");
 				show_prompt = 1;
 			} else if (cmdp < &cmdbuf[CMDLEN-1]) {
 				*cmdp++ = key;
-				putchar(key);
+				if (!is_gps_sentence) {
+					putchar(key);
+				}
 			}
 		}
 	}

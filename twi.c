@@ -219,7 +219,7 @@ static void I2C_Message(uint8_t *msg, uint8_t len) {
 				// TODO:  Check step is initialized correctly....
 				if ( len >= 1) {
 					s8 = (int8_t) msg[1] - PLL.fsk_offset;
-					PLL(fsk)(PLL.fsk_step, s8);		//  Change frequency 
+					PLL(fsk)((uint16_t)PLL.fsk_step * 100, s8);		//  Change frequency 
 					DEBUG2(I2C>=2, ">%02X", s8&0xFF);
 				}
 				break;
@@ -251,7 +251,7 @@ static void I2C_Message(uint8_t *msg, uint8_t len) {
 	default:
 				if (cmd >= 0x80) {		//  Quick FSK Mode
 					s8 = (cmd - 0x80) - PLL.fsk_offset;
-					PLL(fsk)(PLL.fsk_step, s8);		//  Change frequency
+					PLL(fsk)((uint16_t)PLL.fsk_step * 100, s8);		//  Change frequency
 					DEBUG2(I2C>=2, ">%02X", s8&0xFF);
 				}
 	}

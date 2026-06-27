@@ -79,7 +79,7 @@ void pwm_update(uint8_t op, struct entry *e) {
 
 void freq_update(uint8_t op, struct entry *e) {
 	(void)op;
-	rf.rf_freq = e->val.f;
+	rf.rf_freq = (uint32_t)(e->val.f * 100000.0f + 0.5f);
 	set_freq(rf.rf_freq);
 }
 
@@ -257,7 +257,7 @@ void menu_paint() {
 	lcdClear();	
 	switch (menu1) {
 	case 0:
-			sprintf_P(buf, PSTR("%6.3f MHz"), rf.rf_freq);
+			sprintf_P(buf, PSTR("%6.3f MHz"), (double)rf.rf_freq / 100000.0);
 			lcdPrintString(buf);
 			lcdGotoXY(0,1);
 			sprintf_P(buf, PSTR("Level: %d"), rf.level);
@@ -266,7 +266,7 @@ void menu_paint() {
 	case 1:	
 			lcdPrintString_P(PSTR("Frequency >"));
 			lcdGotoXY(0,1);
-			sprintf_P(buf, PSTR("%6.3f MHz"), rf.rf_freq);
+			sprintf_P(buf, PSTR("%6.3f MHz"), (double)rf.rf_freq / 100000.0);
 			lcdPrintString(buf);
 			break;
 	case 2: 			lcdPrintString_P(PSTR("Level >"));
@@ -286,7 +286,7 @@ void  toplevel() {
 		
 	lcd_command(HD44780_CURSOR_OFF);		// Turn off cursor
 	lcdClear();
-	sprintf_P(buf, PSTR("%2d: %6.3f MHz"), channel, rf.rf_freq);
+	sprintf_P(buf, PSTR("%2d: %6.3f MHz"), channel, (double)rf.rf_freq / 100000.0);
 	lcdPrintString(buf);
 	lcdGotoXY(0,1);
 	sprintf_P(buf, PSTR("Level: %d"), rf.level);
@@ -312,8 +312,11 @@ void menu_top(uint8_t key) {
 	case DIR_PRESS2: break;
 	
 	case DIR_PRESS:	menu1 = 2;
-					//entry_start_INT(EN_INT16, pwmval, pwmtop, pwm_update);
-					entry_start_FLOAT(4, 0, rf.rf_freq, 31.5, 4400, freq_update);
+#if _ADF5355
+					entry_start_FLOAT(4, 0, (float)rf.rf_freq / 100000.0f, 31.5, 13600.0f, freq_update);
+#else
+					entry_start_FLOAT(4, 0, (float)rf.rf_freq / 100000.0f, 31.5, 4400.0f, freq_update);
+#endif
 					break;
 	}
 	if (update) {

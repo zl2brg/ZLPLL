@@ -29,20 +29,20 @@
 #define VERSION "4.4B"
 
 #if 1		// ADF5355, ZLPLL 14G
-#include "adf5355.h"
 #define _ADF5355		1
 #define PLLCHIP			"ADF5355"
 #define PLL(a)			ADF5355_##a
 #define LOCKINPUT		MUXOUTPIN
 #define PWM_ENABLE		0
+#include "adf5355.h"
 
 #else		// ADF4351, ZLPLL V4
-#include "ADF435x.h"
 #define _ADF4351		1
 #define PLLCHIP			"ADF4351"
 #define PLL(a)			ADF4351_##a
 #define LOCKINPUT		LOCKIN
 #define PWM_ENABLE		1
+#include "adf435x.h"
 #endif
 
 #define SWEEP		0

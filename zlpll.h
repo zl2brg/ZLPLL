@@ -21,13 +21,15 @@
 #ifndef ZLPLL_H_
 #define ZLPLL_H_
 
+#define PACKED	__attribute__((__packed__))
+
+#include "config.h"
+
 
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <avr/io.h>
-
-#define PACKED	__attribute__((__packed__))
 
 
 #define ZLPLL_MAGIC		0x4002
@@ -144,12 +146,29 @@ struct zlpll_data {
 	uint8_t	level;
 	uint8_t	mult;
 	uint8_t mode;		// LO, Ext Key Beacon, RF Key Beacon
-	uint8_t msg;;		// CW Beacon message number
+	uint8_t msg;		// CW Beacon message number
 	uint16_t spare1;
 	uint16_t spare2;
 	uint16_t spare3;
 	uint16_t spare4;
 };
+
+//  Valid values for the rf.mode settings
+//
+//  Note that bit 0 = RF on/off status
+//            bit 1 = LO(0) / CW Mode(1)
+//			  bit 2 = Sweep enable bit
+//
+#define	MODE_LO_RFOFF		0		// 0b000
+#define MODE_LO_RFON		1		// 0b001
+#define MODE_CW_RFKEY		2		// 0b010
+#define MODE_CW_RFON		3		// 0b011
+#define MODE_Q65_BEACON		6		// 0b110 (bit 1 is set to indicate beacon, bit 2 distinguishes from CW)
+#define MODE_Q65_CW2_BEACON	7		// 0b111 (Q65 beacon with CW on alternating periods)
+#define MODE_SWEEP			5		// 0b101
+
+#define MODE_RFON_BIT			0b001
+#define MODE_BEACON_BIT			0b010
 
 
 
@@ -167,9 +186,11 @@ union param_data {
 
 struct config_data {
 	uint16_t	magic;
-	uint32_t	spare;
+	uint16_t	q65_tone_spacing;	// tone spacing in 100th of Hz (e.g. 667 for 6.67 Hz)
+	uint8_t		q65_period;			// period in seconds (e.g. 30 or 60)
+	uint8_t		q65_beacon_tx_mode;	// 0=Off, 1=Even min, 2=Odd min, 3=Every min
 	uint32_t	ext_ref;
-	uint32_t	spare1;
+	uint32_t	int_ref;
 	uint8_t		bleed;		
 	uint8_t		max_doubler;	// Maximum doubler frequency
 	uint8_t		charge_pump;
@@ -182,7 +203,7 @@ struct config_data {
 	uint8_t		t1;			// ms
 	uint8_t		t2;			// ms
 	uint8_t		gap;
-	uint8_t		spare2;	
+	uint8_t		q65_submode; // 0=A, 1=B, 2=C, 3=D, 4=E, 0xFF=Custom
 
 #if PWM_ENABLE	
 	uint16_t	pwmval;
@@ -200,6 +221,8 @@ struct config_data {
 #define SB(val,pos)	(((uint32_t)(val))<<(pos))
 
 void default_config();
+void save_config();
+void update_q65_spacing();
 
 uint8_t check_pll_locked();
 void cmd_channel(int ch);

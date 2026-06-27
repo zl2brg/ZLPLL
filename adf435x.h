@@ -29,7 +29,7 @@
 #define ADF4351_MIN_FREQ	(2200.0/64)
 
 void ADF4351_set_rflevel(int8_t enable, int8_t level);
-void ADF4351_set_freq(float freq);
+void ADF4351_set_freq(uint32_t freq);
 void ADF4351_set_muxout(uint8_t v);
 void ADF4351_powerdown();
 void ADF4351_fsk(uint16_t step, int16_t delta);

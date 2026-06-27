@@ -28,6 +28,9 @@
 #include "zlpll.h"
 #include "adf5355.h"
 
+extern volatile uint8_t fsk_initialized;
+extern volatile uint8_t q65_sdreset_val;
+
 // ADF5355 Version
 static void
 PLL_Write2(uint32_t out)
@@ -155,7 +158,7 @@ void ADF5355_set_freq(uint32_t freq)
 		rfdiv_sel = 6;
 		output_div = 64;
 	}
-	printf("freq=%lu, rfdiv_sel=%d, output_div=%d\n", freq, rfdiv_sel, output_div);
+	DEBUG(PLL > 2, "freq=%lu, rfdiv_sel=%d, output_div=%d", freq, rfdiv_sel, output_div);
 	
 	rfB_enable = freq >= MAX_VCO_FREQ ? 1 : 0;
 	rfA_enable = !rfB_enable;
@@ -285,11 +288,13 @@ void ADF5355_set_freq(uint32_t freq)
 	PLL.MOD = MOD2;
 	PLL.RDIV = RDIV;
 	PLL.rf_mult = rfB_enable + 1; // Multiplication factor
-	PLL.rf_div = 1 << output_div; // Division factor
-								  //	TO DO
-								  //	PLL.ref = ref;
+	// output_div already contains the RF output divider value (1,2,4,8,...64).
+	// Do not shift again, otherwise FSK step scaling is wrong by powers of two.
+	PLL.rf_div = output_div;
+	PLL.ref = fref;
 	PLL.rfA_enable = rfA_enable;
 	PLL.rfB_enable = rfB_enable;
+	fsk_initialized = 0;
 }
 
 void ADF5355_set_muxout(uint8_t v)
@@ -320,34 +325,47 @@ void ADF5355_fsk(uint16_t step, int16_t delta)
 	int32_t FRAC1;
 	uint16_t intN;
 	float stepsz, df1;
-	uint16_t MOD2, FRAC2, scale;
+	uint16_t MOD2;
+	int32_t FRAC2_shift, new_FRAC2;
 	int16_t deltaF1;
 	uint8_t autocal;
-	uint32_t reg;
 
-	autocal = ISSET(MUXOUTPIN) ? 0 : 1; //  If unlocked then perform autocal
+	autocal = 0; // Disable autocal for FSK updates to ensure smooth frequency shifting
 
-	step = step * (float)PLL.rf_div / (float)PLL.rf_mult; // Scale step to VCO frequency range
-	stepsz = PLL.ref * 1.0e5 / MOD1;
-	df1 = (float)step * delta / stepsz;
+	float step_hz = (float)step / 100.0f;
+	float step_vco = step_hz * (float)PLL.rf_div / (float)PLL.rf_mult; // Scale step to VCO frequency range
+	float pfd_hz = (float)PLL.ref * 10.0f;
+	if (PLL.reg[4] & SB(1, 26)) {
+		pfd_hz *= 2.0f; // Reference Doubler active
+	}
+	pfd_hz /= PLL.RDIV; // Reference Divider
+	stepsz = pfd_hz / (float)MOD1;
+	df1 = step_vco * (float)delta / stepsz;
 	deltaF1 = (int16_t)df1;
 	MOD2 = 8000; // Fixme
-	FRAC2 = (df1 - deltaF1) * MOD2;
-	scale = MOD2 / PLL.MOD;
+	FRAC2_shift = (df1 - (float)deltaF1) * (float)MOD2;
 
-	//  Remove the GCD calculation
-	PLL.MOD = MOD2;
-	PLL.FRAC2 *= scale;
+	if (PLL.MOD != MOD2)
+	{
+		PLL.FRAC2 = ((uint32_t)PLL.FRAC2 * MOD2) / PLL.MOD;
+		PLL.MOD = MOD2;
+	}
 
 	intN = PLL.INT;
 	FRAC1 = (int32_t)PLL.FRAC1 + deltaF1;
-	FRAC2 += PLL.FRAC2;
+	new_FRAC2 = (int32_t)PLL.FRAC2 + FRAC2_shift;
 
-	if (FRAC2 >= MOD2)
+	while (new_FRAC2 < 0)
 	{
-		FRAC2 -= MOD2;
+		new_FRAC2 += MOD2;
+		FRAC1--;
+	}
+	while (new_FRAC2 >= MOD2)
+	{
+		new_FRAC2 -= MOD2;
 		FRAC1++;
 	}
+
 	if (FRAC1 < 0L)
 	{ // Next integer divisor down
 		intN--;
@@ -360,36 +378,40 @@ void ADF5355_fsk(uint16_t step, int16_t delta)
 	}
 	FRAC1 &= 0x00FFFFFFUL;
 
-	// PRINTLN("PLL step=%d, N=%d", step, deltaF1);
-	// PRINTLN("      INT=%d  FRAC1=%ld  FRAC2=%d  MOD2=%d", intN, FRAC1, FRAC2, MOD2);
-
-	// Use sigma-delta bit to determine if fsk mode is enabled.  We only need to change
+	// Use fsk_initialized to determine if fsk mode is enabled.  We only need to change
 	// the registers once when first entering fsk mode
-	reg = PLL.reg[3];
-	if (!(reg & SB(1, 30)))
+	if (!fsk_initialized)
 	{
-		DEBUG(PLL > 2, "FSK disable sigma-delta");
+		DEBUG(PLL > 2, "FSK initialize");
 		//  Disable ADC (reg10) appears to stop random unlocks
-		//  Technically these 3 registers only need to be changed once when enter fsk mode
-		PLL_Write2(PLL.reg[10] & ~SB(1, 5)); // Disable ADC Calibration
-		PLL_Write2(PLL.reg[7] & ~SB(1, 4));	 // Fractional-N Lock detect
-		PLL_Write2(PLL.reg[6] & ~SB(1, 11)); // Disable MTLD
-		PLL_Write2(PLL.reg[4] & ~SB(1, 4));	 // Counter reset disable
-		PLL_Write2(PLL.reg[3] | SB(1, 30));	 // Disable sigma-delta reset on reload
+		//  Technically these registers only need to be changed once when entering fsk mode
+		PLL.reg[10] &= ~SB(1, 5);  // Disable ADC Calibration
+		PLL_Write2(PLL.reg[10]);
+		
+		PLL.reg[7] &= ~SB(1, 4);   // Fractional-N Lock detect
+		PLL_Write2(PLL.reg[7]);
+		
+		PLL.reg[6] &= ~SB(1, 11);  // Disable MTLD
+		PLL_Write2(PLL.reg[6]);
+		
+		PLL.reg[4] &= ~SB(1, 4);   // Counter reset disable
+		PLL_Write2(PLL.reg[4]);
+		
+		if (q65_sdreset_val) {
+			PLL.reg[3] |= SB(1, 30);   // Disable sigma-delta reset on reload
+		} else {
+			PLL.reg[3] &= ~SB(1, 30);  // Enable sigma-delta reset on reload
+		}
+		PLL_Write2(PLL.reg[3]);
+		
+		fsk_initialized = 1;
 		autocal = 1;
 	}
 
-	//  Update lock detect to either integer to fractional-N
-	//	reg = (FRAC1 == 0 && FRAC2 == 0) ? PLL.reg[7]|SB(1, 4) : PLL.reg[7] & ~SB(1, 4);
-	//	if (reg != PLL.reg[7]) {
-	//		DEBUG(PLL>2, "FSK change lock mode %02x @%d", (uint8_t)reg, delta);
-	//		PLL_Write2(reg);		// Update register7
-	//	}
-
-	if (FRAC1 == 0 && FRAC2 == 0)
-		FRAC2++; //  Workaround to prevent integer lock detect issue
+	if (FRAC1 == 0 && new_FRAC2 == 0)
+		new_FRAC2++; //  Workaround to prevent integer lock detect issue
 	//
-	PLL_Write2(2 | SB(FRAC2, 18) | SB(MOD2, 4));
+	PLL_Write2(2 | SB(new_FRAC2, 18) | SB(MOD2, 4));
 	PLL_Write2(1 | SB(FRAC1, 4)); // FRAC1
 
 	if (autocal)

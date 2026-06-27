@@ -18,12 +18,8 @@ SYSINCLUDES := $(patsubst %,-I %,$(SYSINCLUDE))
 
 SOURCES := zlpll.c \
            adf5355.c \
-           encoder.c \
            i2c_slave.c \
            i2c.c \
-           lcd.c \
-           lcd_bargraph.c \
-           menu.c \
            mgm.c \
            usart.c \
            twi.c
@@ -33,11 +29,8 @@ SOURCES := zlpll.c \
 HEADERS := zlpll.h \
            adf5355.h \
            cw.h \
-           encoder.h \
            i2c_slave.h \
            i2c.h \
-           lcd.h \
-           menu.h \
            mgm.h \
            usart.h \
            twi.h \
